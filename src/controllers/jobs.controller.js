@@ -1,6 +1,6 @@
 import { isValidObjectId } from 'mongoose';
 import { withRedis } from '../config/redis.js';
-import { Job, User } from '../models/index.js';
+import { Job, User, Video } from '../models/index.js';
 import { ValidationError, readText, readPlatforms } from '../utils/validate.js';
 import { getStorage, isOwnKey, MAX_UPLOAD_BYTES } from '../storage/index.js';
 import { loadVoiceInput } from './voice.controller.js';
@@ -12,7 +12,9 @@ async function withVoice(userId, input) {
   return voice ? { ...input, voice } : input;
 }
 
-const CREATABLE_TYPES = ['plan', 'repurpose', 'review'];
+const CREATABLE_TYPES = ['plan', 'repurpose', 'review', 'analyze'];
+// Instagram's caption limit.
+export const MAX_CAPTION = 2200;
 const MAX_SOURCE_TEXT = 50_000;
 export const REPURPOSE_COUNT = { min: 3, max: 10, default: 5 };
 
@@ -108,7 +110,53 @@ async function buildReviewInput(userId) {
   });
 }
 
-const BUILD_INPUT = { plan: buildPlanInput, repurpose: buildRepurposeInput, review: buildReviewInput };
+// An analyze job scores one of the user's uploaded videos (step 7: Reach Score). It
+// snapshots the video's storage key so the agents service can read it, plus the profile and
+// the caption the creator plans to post with it.
+async function buildAnalyzeInput(userId, body) {
+  const { videoId } = body;
+  if (typeof videoId !== 'string' || !isValidObjectId(videoId)) throw new ValidationError('videoId must be a video id');
+  const caption = body.caption === undefined ? '' : readText(body.caption, 'caption', MAX_CAPTION);
+
+  const video = await Video.findOne({ _id: videoId, userId, expiresAt: { $gt: new Date() } }).lean();
+  if (!video) throw new NotFoundError('Video not found');
+  if (video.status !== 'ready') throw new ValidationError('The video has not finished uploading');
+
+  const user = isValidObjectId(userId) ? await User.findById(userId).lean() : null;
+  if (!user) throw new NotFoundError('User not found');
+
+  return withVoice(userId, {
+    videoId,
+    video: {
+      key: video.key,
+      contentType: video.contentType,
+      durationSeconds: video.durationSeconds,
+      sizeBytes: video.sizeBytes,
+    },
+    niche: user.niche ?? '',
+    goal: user.goal ?? '',
+    caption,
+  });
+}
+
+// Video analysis is the most expensive job, so the same video with the same caption is
+// analysed once: a finished or running analysis is returned instead of a new job.
+function findSameAnalysis(userId, input) {
+  return Job.findOne({
+    userId,
+    type: 'analyze',
+    status: { $in: ['queued', 'running', 'done'] },
+    'input.videoId': input.videoId,
+    'input.caption': input.caption,
+  }).sort({ createdAt: -1 });
+}
+
+const BUILD_INPUT = {
+  plan: buildPlanInput,
+  repurpose: buildRepurposeInput,
+  review: buildReviewInput,
+  analyze: buildAnalyzeInput,
+};
 
 export async function createJob(req, res) {
   const body = req.body ?? {};
@@ -124,6 +172,11 @@ export async function createJob(req, res) {
     if (err instanceof ValidationError) return res.status(400).json({ error: err.message });
     if (err instanceof NotFoundError) return res.status(404).json({ error: err.message });
     throw err;
+  }
+
+  if (type === 'analyze' && body.fresh !== true) {
+    const existing = await findSameAnalysis(req.userId, input);
+    if (existing) return res.status(200).json({ job: publicJob(existing), reused: true });
   }
 
   const job = await Job.create({ userId: req.userId, type, input });

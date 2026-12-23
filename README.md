@@ -130,6 +130,16 @@ Expiry: the API deletes the files and record of expired videos when it starts an
 record. A Mongo TTL index on `expiresAt` removes any record left a day after it expired.
 `DELETE /me` removes a user's videos and thumbnails with the rest of their files.
 
+## Reach Score (step 7)
+
+`POST /jobs` with `{ "type": "analyze", "videoId": "...", "caption": "..." }` queues an analysis
+of one of the caller's ready, unexpired videos (`caption` is optional, up to 2,200 characters).
+The job input snapshots the video's storage key, length and size, the niche and goal, and the
+brand voice. Asking again for the same video and caption returns the queued, running or
+finished analysis with status 200 and `"reused": true` instead of a new job, to save Gemini
+tokens; send `"fresh": true` to analyse again. The result holds `reachScore` and one entry per
+signal with its `score`, `reason` and `fix`.
+
 ## Redis (optional)
 
 Redis adds two things: after `POST /jobs` saves a job in MongoDB, its id is pushed to the list
